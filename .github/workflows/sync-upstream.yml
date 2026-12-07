@@ -1,0 +1,84 @@
+name: Sync from upstream
+
+# 每 12 小时把原仓库 https://github.com/magicapple123/workbuddy-shift 镜像到本仓库，
+# 原仓库被删除或屏蔽后，本仓库仍保留最近一次同步的完整代码。
+#
+# 说明：使用默认的 GITHUB_TOKEN 推送，由 GITHUB_TOKEN 触发的推送不会再次触发
+# 其他工作流，因此镜像过来的 upstream 工作流不会被反复执行。
+
+on:
+  schedule:
+    # UTC 00:00 / 12:00，即北京时间 08:00 / 20:00
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/magicapple123/workbuddy-shift.git
+
+      - name: Fetch upstream
+        run: |
+          # 原仓库被删除或无法访问时，此步骤会失败并触发 Actions 告警；
+          # 本仓库中已同步的内容会原样保留。
+          git fetch --force --prune --tags upstream
+          git remote set-head upstream --auto
+
+      - name: Mirror default branch
+        id: sync
+        env:
+          WORKFLOW_FILE: .github/workflows/sync-upstream.yml
+        run: |
+          UPSTREAM_REF="$(git symbolic-ref refs/remotes/upstream/HEAD)"
+          UPSTREAM_BRANCH="${UPSTREAM_REF#refs/remotes/upstream/}"
+          echo "上游默认分支：$UPSTREAM_BRANCH"
+
+          # 用上游内容整体覆盖本仓库 main（含提交历史），再补回本工作流文件；
+          # 否则同步会把自己删掉，定时任务随之失效。
+          git checkout -B main origin/main
+          git reset --hard "upstream/$UPSTREAM_BRANCH"
+          git checkout origin/main -- "$WORKFLOW_FILE"
+
+          if [ "$(git write-tree)" = "$(git rev-parse 'origin/main^{tree}')" ]; then
+            echo "上游无变化，跳过推送"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore: sync upstream $UPSTREAM_BRANCH ($(git rev-parse --short "upstream/$UPSTREAM_BRANCH"))"
+          git push origin main --force-with-lease
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Mirror tags
+        run: git push --force origin --tags
+
+      - name: Keepalive
+        # 公开仓库连续 60 天无活动会自动停用定时任务。
+        # 若最近 50 天没有提交，补一个空提交，保证同步任务不被停用。
+        if: steps.sync.outputs.changed != 'true'
+        run: |
+          LAST_COMMIT="$(git log -1 --format=%ct origin/main)"
+          if [ $(( ($(date -u +%s) - LAST_COMMIT) / 86400 )) -ge 50 ]; then
+            git reset --hard origin/main
+            git commit --allow-empty -m "chore: keepalive"
+            git push origin main
+          fi
