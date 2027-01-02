@@ -1,0 +1,106 @@
+name: Sync from upstream
+
+# 每 12 小时把原仓库 https://github.com/magicapple123/workbuddy-shift 镜像到本仓库，
+# 原仓库被删除或屏蔽后，本仓库仍保留最近一次同步的完整代码。
+#
+# 备份布局：
+# - main 与上游代码保持一致（含完整提交历史）。
+# - GitHub 不允许默认的 GITHUB_TOKEN 创建/更新 .github/workflows 下的文件，
+#   直接推送含这些文件的提交会被整体拒绝（without workflows permission）。
+#   因此上游的 .github/workflows 内容会转存到 .upstream-backup/github-workflows/，
+#   既不触发上游 CI，也保证内容不丢失。
+# - 上游 tag 记录在 .upstream-backup/tags.txt（tag 名 / tag 对象 / 目标提交）。
+#
+# 灾难恢复：
+#   1. 把 .upstream-backup/github-workflows/ 下的文件复制回 .github/workflows/
+#   2. 按 .upstream-backup/tags.txt 用 `git tag <名称> <目标提交>` 重建 tag
+
+on:
+  schedule:
+    # UTC 00:00 / 12:00，即北京时间 08:00 / 20:00
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/magicapple123/workbuddy-shift.git
+
+      - name: Fetch upstream
+        run: |
+          # 原仓库被删除或无法访问时，此步骤会失败并触发 Actions 告警；
+          # 本仓库中已同步的内容会原样保留。
+          git fetch --force --prune --tags upstream
+          git remote set-head upstream --auto
+
+      - name: Mirror main
+        id: sync
+        env:
+          BACKUP_DIR: .upstream-backup
+        run: |
+          UPSTREAM_REF="$(git symbolic-ref refs/remotes/upstream/HEAD)"
+          UPSTREAM_BRANCH="${UPSTREAM_REF#refs/remotes/upstream/}"
+          echo "上游默认分支：$UPSTREAM_BRANCH"
+
+          # 用上游内容整体覆盖本仓库 main（含提交历史）
+          git checkout -B main origin/main
+          git reset --hard "upstream/$UPSTREAM_BRANCH"
+
+          # 把上游 workflow 文件转存到普通目录，绕开 GITHUB_TOKEN 的 workflows 权限限制
+          rm -rf "$BACKUP_DIR/github-workflows"
+          if [ -d .github/workflows ]; then
+            mkdir -p "$BACKUP_DIR/github-workflows"
+            cp -a .github/workflows/. "$BACKUP_DIR/github-workflows/"
+          fi
+          # 保留本仓库自己的工作流，否则同步会把自己删掉
+          git rm -r -q --ignore-unmatch .github/workflows
+          git checkout origin/main -- .github/workflows
+
+          # 记录上游 tag，便于原仓库消失后重建
+          mkdir -p "$BACKUP_DIR"
+          {
+            printf '# tag\ttag-object\ttarget-commit\tsubject\n'
+            git for-each-ref refs/tags --format='%(refname:short)%09%(objectname)%09%(*objectname)%09%(contents:subject)'
+          } > "$BACKUP_DIR/tags.txt"
+          git add "$BACKUP_DIR"
+
+          if [ "$(git write-tree)" = "$(git rev-parse 'origin/main^{tree}')" ]; then
+            echo "上游无变化，跳过推送"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore: sync upstream $UPSTREAM_BRANCH ($(git rev-parse --short "upstream/$UPSTREAM_BRANCH")) [skip ci]"
+          git push origin main --force-with-lease
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keepalive
+        # 公开仓库连续 60 天无活动会自动停用定时任务。
+        # 若最近 50 天没有提交，补一个空提交，保证同步任务不被停用。
+        if: steps.sync.outputs.changed != 'true'
+        run: |
+          LAST_COMMIT="$(git log -1 --format=%ct origin/main)"
+          if [ $(( ($(date -u +%s) - LAST_COMMIT) / 86400 )) -ge 50 ]; then
+            git reset --hard origin/main
+            git commit --allow-empty -m "chore: keepalive [skip ci]"
+            git push origin main
+          fi
